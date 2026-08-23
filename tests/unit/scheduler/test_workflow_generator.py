@@ -1,27 +1,32 @@
-import pytest
 import yaml
 
 from osa_tool.config.settings import WorkflowSettings
 from osa_tool.core.models.task import TaskStatus
-from osa_tool.operations.codebase.workflow_generation.workflow_generator import SourceCraftWorkflowGenerator
+from osa_tool.operations.codebase.workflow_generation.workflow_generator import (
+    GitHubWorkflowGenerator,
+    GitLabWorkflowGenerator,
+    SourceCraftWorkflowGenerator,
+)
 from osa_tool.scheduler.plan import Plan
 
 
 def _settings(**kwargs) -> WorkflowSettings:
-    defaults = dict(
-        include_black=False,
-        include_tests=False,
-        include_pep8=False,
-        include_autopep8=False,
-        include_fix_pep8=False,
-        include_pypi=False,
-        python_versions=["3.11"],
-        pep8_tool="flake8",
-        use_poetry=False,
-        branches=[],
-        codecov_token=False,
-        include_codecov=False,
-    )
+    defaults = {
+        "include_black": False,
+        "include_tests": False,
+        "include_pep8": False,
+        "include_autopep8": False,
+        "include_fix_pep8": False,
+        "include_pypi": False,
+        "include_ruff": False,
+        "use_uv": False,
+        "python_versions": ["3.11"],
+        "pep8_tool": "flake8",
+        "use_poetry": False,
+        "branches": [],
+        "codecov_token": False,
+        "include_codecov": False,
+    }
     defaults.update(kwargs)
     return WorkflowSettings(**defaults)
 
@@ -236,3 +241,52 @@ def test_plan_none_does_not_raise(tmp_path):
     gen = SourceCraftWorkflowGenerator(str(tmp_path))
     gen.generate_selected_jobs(_settings(include_black=True), plan=None)
     assert (tmp_path / "ci.yaml").exists()
+
+
+def test_sourcecraft_ruff_cube(tmp_path):
+    gen = SourceCraftWorkflowGenerator(str(tmp_path))
+    gen.generate_selected_jobs(_settings(include_ruff=True), plan=None)
+    config = _load_ci(tmp_path)
+    cubes = config["workflows"]["lint"]["tasks"][0]["cubes"]
+    assert any(c["name"] == "ruff" for c in cubes)
+    ruff_cube = next(c for c in cubes if c["name"] == "ruff")
+    assert any("ruff check" in s for s in ruff_cube["script"])
+    assert any("ruff format" in s for s in ruff_cube["script"])
+
+
+def test_sourcecraft_tests_with_uv(tmp_path):
+    gen = SourceCraftWorkflowGenerator(str(tmp_path))
+    gen.generate_selected_jobs(_settings(include_tests=True, use_uv=True), plan=None)
+    config = _load_ci(tmp_path)
+    cubes = config["workflows"]["tests"]["tasks"][0]["cubes"]
+    assert any("uv pip install" in s for s in cubes[0]["script"])
+
+
+def test_github_workflow_generator_ruff(tmp_path):
+    gen = GitHubWorkflowGenerator(str(tmp_path))
+    gen.generate_selected_jobs(_settings(include_ruff=True), plan=None)
+    ruff_file = tmp_path / "ruff.yml"
+    assert ruff_file.exists()
+    content = ruff_file.read_text()
+    assert "astral-sh/ruff-action" in content
+
+
+def test_github_workflow_generator_unit_test_uv(tmp_path):
+    gen = GitHubWorkflowGenerator(str(tmp_path))
+    gen.generate_selected_jobs(_settings(include_tests=True, use_uv=True), plan=None)
+    test_file = tmp_path / "unit_test.yml"
+    assert test_file.exists()
+    content = test_file.read_text()
+    assert "uv pip install" in content
+
+
+def test_gitlab_workflow_generator_ruff(tmp_path):
+    gen = GitLabWorkflowGenerator(str(tmp_path))
+    gen.generate_selected_jobs(_settings(include_ruff=True), plan=None)
+    gitlab_file = tmp_path / ".gitlab-ci.yml"
+    assert gitlab_file.exists()
+    content = gitlab_file.read_text()
+    assert "ruff:" in content
+    assert "ruff check" in content
+    assert "ruff format --check" in content
+

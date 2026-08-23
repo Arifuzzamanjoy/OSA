@@ -72,6 +72,11 @@ class WorkflowGenerator(ABC):
         pass
 
     @abstractmethod
+    def generate_ruff(self) -> None:
+        """Generate Ruff linter and formatter part."""
+        pass
+
+    @abstractmethod
     def generate_selected_jobs(self, settings: WorkflowSettings, plan: Plan) -> List[str]:
         """Generate selected jobs based on settings.
 
@@ -192,6 +197,7 @@ class GitHubWorkflowGenerator(WorkflowGenerator):
         coverage: bool = True,
         timeout_minutes: int = 15,
         codecov_token: bool = False,
+        use_uv: bool = False,
     ) -> str:
         """
         Generate a GitHub Actions workflow for running unit tests.
@@ -206,10 +212,14 @@ class GitHubWorkflowGenerator(WorkflowGenerator):
             coverage: Whether to include code coverage reporting.
             timeout_minutes: Maximum time in minutes for the job to run.
             codecov_token: Whether to use a Codecov token for uploading coverage.
+            use_uv: Whether to use uv instead of pip for dependency installation.
 
         Returns:
             str: Path to the generated file.
         """
+        if use_uv:
+            dependencies_command = dependencies_command.replace("pip install", "uv pip install")
+
         if branches:
             on_section = {
                 "push": {"branches": branches},
@@ -242,6 +252,41 @@ class GitHubWorkflowGenerator(WorkflowGenerator):
         )
 
         file_path = os.path.join(self.output_dir, "unit_test.yml")
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(rendered)
+
+        return file_path
+
+    def generate_ruff(
+        self,
+        name: str = "Ruff",
+        branches: List[str] = [],
+        src: str = ".",
+    ) -> str:
+        """
+        Generate a GitHub Actions workflow for running the Ruff linter and formatter.
+
+        Args:
+            name: Workflow name.
+            branches: List of branches to trigger on.
+            src: Source directory to lint/format.
+
+        Returns:
+            str: Path to the generated file.
+        """
+        if branches:
+            on_section = {"push": {"branches": branches}, "pull_request": {"branches": branches}}
+        else:
+            on_section = ["push", "pull_request"]
+
+        template = self.load_template("ruff.yml")
+        rendered = template.format(
+            name=name,
+            on_section=yaml.dump(on_section, default_flow_style=False).rstrip(),
+            src=src,
+        )
+
+        file_path = os.path.join(self.output_dir, "ruff.yml")
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(rendered)
 
@@ -519,6 +564,7 @@ class GitHubWorkflowGenerator(WorkflowGenerator):
                 python_versions=settings.python_versions,
                 codecov_token=settings.codecov_token,
                 coverage=settings.include_codecov,
+                use_uv=settings.use_uv,
             )
             generated_files.append(file_path)
             if plan is not None:
@@ -557,6 +603,12 @@ class GitHubWorkflowGenerator(WorkflowGenerator):
             if plan is not None:
                 plan.mark_done("include_pypi")
 
+        if settings.include_ruff:
+            file_path = self.generate_ruff(branches=settings.branches)
+            generated_files.append(file_path)
+            if plan is not None:
+                plan.mark_done("include_ruff")
+
         return generated_files
 
 
@@ -588,11 +640,12 @@ class SourceCraftWorkflowGenerator(WorkflowGenerator):
     ) -> dict:
         return self._cube("black", python_version, [f"pip install black", f"black {options} {src}"])
 
-    def generate_unit_test(self, python_version: str = "3.11", test_command: str = "pytest") -> dict:
+    def generate_unit_test(self, python_version: str = "3.11", test_command: str = "pytest", use_uv: bool = False) -> dict:
+        install_cmd = "uv pip install" if use_uv else "pip install"
         return self._cube(
             f"pytest-{python_version.replace('.', '-')}",
             python_version,
-            ["pip install -r requirements.txt pytest pytest-cov", f"{test_command} || test $? -eq 5"],
+            [f"{install_cmd} -r requirements.txt pytest pytest-cov", f"{test_command} || test $? -eq 5"],
         )
 
     def generate_pep8(self, tool: str = "flake8", python_version: str = "3.11", src: str = ".") -> dict:
@@ -608,6 +661,11 @@ class SourceCraftWorkflowGenerator(WorkflowGenerator):
 
     def generate_slash_command_dispatch(self) -> None:
         pass
+
+    def generate_ruff(self, python_version: str = "3.11", src: str = ".") -> dict:
+        return self._cube(
+            "ruff", python_version, ["pip install ruff", f"ruff check {src}", f"ruff format --check {src}"]
+        )
 
     def generate_pypi_publish(self, python_version: str = "3.11", use_poetry: bool = False) -> dict:
         if use_poetry:
@@ -655,9 +713,14 @@ class SourceCraftWorkflowGenerator(WorkflowGenerator):
             if plan is not None:
                 plan.mark_done("include_fix_pep8")
 
+        if settings.include_ruff:
+            lint_cubes.append(self.generate_ruff(python_version=latest))
+            if plan is not None:
+                plan.mark_done("include_ruff")
+
         if settings.include_tests:
             for version in python_versions:
-                test_cubes.append(self.generate_unit_test(python_version=version))
+                test_cubes.append(self.generate_unit_test(python_version=version, use_uv=settings.use_uv))
             if plan is not None:
                 plan.mark_done("include_tests")
 
@@ -858,6 +921,25 @@ class GitLabWorkflowGenerator(WorkflowGenerator):
         template = self.load_template("slash_command_dispatch.yml")
         return template.format(commands=",".join(commands))
 
+    def generate_ruff(
+        self,
+        name: str = "Ruff Lint & Format",
+        python_version: str = "3.10",
+        src: str = ".",
+        branches: List[str] = None,
+    ) -> str:
+        branches_section = self._generate_branches_section(branches)
+
+        return f"""ruff:
+  stage: lint
+  image: python:{python_version}
+  script:
+    - pip install ruff
+    - ruff check {src}
+    - ruff format --check {src}
+  {branches_section}
+"""
+
     def generate_pypi_publish(
         self,
         name: str = "PyPI Publish",
@@ -966,6 +1048,16 @@ class GitLabWorkflowGenerator(WorkflowGenerator):
             )
             if plan is not None:
                 plan.mark_done("include_pypi")
+
+        if settings.include_ruff:
+            yaml_parts.append(
+                self.generate_ruff(
+                    python_version=settings.python_versions[-1],
+                    branches=settings.branches,
+                )
+            )
+            if plan is not None:
+                plan.mark_done("include_ruff")
 
         content = "\n".join(part for part in yaml_parts if part) + "\n"
         file_path = os.path.join(self.output_dir, ".gitlab-ci.yml")
